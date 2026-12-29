@@ -8,12 +8,15 @@ if __name__ == '__main__':
         os.environ[key] = '1'
 
 import numpy as np
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, vstack
 from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.linalg import splu
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
-from backbone import build
+from backbone import build, service_limits
+from branches import improve as trade_branches
+from paths import improve as fit_walking_disks
 
 
 # Leave room for the scorer sampling the track at discrete intervals.
@@ -64,14 +67,14 @@ def alternatives(a, b, homes):
     return rows, bends, excess, hit
 
 
-def shape(peaks, edges, homes, mass):
+def shape(peaks, edges, homes, mass, price_factor=1.6):
     """A resident gets one vote, even if reached by several alternative lines."""
     options = [alternatives(peaks[i], peaks[j], homes) for i, j in edges]
     covered = np.zeros(len(homes), dtype=int)
     chosen = np.zeros(len(edges), dtype=int)
     for rows, _, _, hit in options:
         covered[rows] += hit[0]
-    price = 1.6 * (mass @ mass)
+    price = price_factor * (mass @ mass)
     for order in (range(len(edges)), reversed(range(len(edges))), range(len(edges))):
         for k in order:
             rows, bends, extra, hit = options[k]
@@ -237,6 +240,10 @@ def tighten(nodes, links, homes, n):
         if directness(xy, lines, n) > limit:
             xy = previous
             break
+    return compact(xy, links)
+
+
+def compact(xy, links):
     # Collapse coinciding endpoints of fully retracted feeders.
     index, out, kept = {}, [], set()
     for p in xy:
@@ -251,21 +258,232 @@ def tighten(nodes, links, homes, n):
     return out, [list(link) for link in sorted(kept)]
 
 
+def row_pairs(edges, values, size):
+    """A linear combination of the two endpoint positions for each row."""
+    return csr_matrix((values.ravel(), edges.ravel(), np.arange(0, 2*len(edges)+1, 2)),
+                      shape=(len(edges), size))
+
+
+def assign(xy, edges, cells):
+    """Project homes onto their nearest segment, returning barycentric weights."""
+    a, b = xy[edges.T]
+    v = b-a
+    inv = 1. / np.maximum(1e-16, dot(v, v))
+    which, weights, gap = [], [], []
+    for offset in range(0, len(cells), 400):
+        p = cells[offset:offset+400]
+        dx = p[:, 0, None]-a[:, 0]
+        dy = p[:, 1, None]-a[:, 1]
+        t = np.clip((dx*v[:, 0]+dy*v[:, 1])*inv, 0., 1.)
+        dist = (dx-t*v[:, 0])**2 + (dy-t*v[:, 1])**2
+        ij = (np.arange(len(p)), dist.argmin(axis=1))
+        which.append(ij[1])
+        weights.append(t[ij])
+        gap.append(dist[ij])
+    return np.concatenate(which), np.concatenate(weights), np.sqrt(np.concatenate(gap))
+
+
+def fit(xy, edges, customers, n, seg, t, weights):
+    """Shorten all links together with a disk constraint for each household.
+
+    For fixed projections, both segment vectors and walking offsets are affine
+    in the free node positions. Split the problem into a sparse least-squares
+    update, shrinkage of the track vectors, and projection onto walking disks.
+    """
+    links = row_pairs(edges, np.tile([1., -1.], (len(edges), 1)), len(xy))
+    walks = row_pairs(edges[seg], np.column_stack((1-t, t)), len(xy))
+    mat = vstack([links, walks], format='csr')
+    mobile = mat[:, n:]
+    fixed = mat[:, :n] @ xy[:n]
+    m = len(edges)
+    fixed[m:] -= customers
+    solve = splu((mobile.T @ mobile).tocsc()).solve
+    transpose = mobile.T.tocsr()
+    split = mobile @ xy[n:] + fixed
+    dual = np.zeros_like(split)
+    for _ in range(300):
+        free = solve(transpose @ (split - dual - fixed))
+        lifted = mobile @ free + fixed
+        y = lifted + dual
+        r = np.maximum(1e-15, norm(y))
+        scale = np.empty_like(r)
+        scale[:m] = np.maximum(0., 1 - .08*weights/r[:m])
+        scale[m:] = np.minimum(1., .9977/r[m:])
+        split = y * scale[:, None]
+        dual = y - split
+    return np.vstack((xy[:n], np.clip(free, -30., 30.)))
+
+
+def traffic(xy, edges, n):
+    """Count how often a track segment is used on a shortest inter-peak trip."""
+    a, b = edges.T
+    lengths = norm(xy[a]-xy[b])
+    graph = csr_matrix((lengths, (a, b)), shape=(len(xy), len(xy)))
+    dist, pred = dijkstra(graph, indices=np.arange(n), directed=False, return_predecessors=True)
+    use = np.zeros((len(xy), len(xy)))
+    for src in range(n):
+        flow = np.zeros(len(xy))
+        flow[:n] = 1. / np.maximum(dist[src, :n], 1.)
+        for j in np.argsort(-dist[src], kind='stable'):
+            parent = pred[src, j]
+            if parent >= 0:
+                flow[parent] += flow[j]
+                use[parent, j] += flow[j]
+    weights = use[a, b] + use[b, a]
+    return np.clip(weights / max(weights.mean(), .001), 0., 4.)
+
+
+def relax(nodes, links, homes, n):
+    """Preserve the original service area. Keep the original if no improvement qualifies."""
+    if len(nodes) <= n or n < 2 or not links:
+        return nodes, links
+    xy, edges = np.asarray(nodes, float), np.asarray(links, int)
+    _, _, gap = assign(xy, edges, homes)
+    customers = homes[gap <= 1.0000001]
+    if not len(customers):
+        return nodes, links
+    limit = directness(xy, edges, n) + .008
+    a, b = edges.T
+    best = norm(xy[a]-xy[b]).sum()
+    original = xy.copy()
+    importance = traffic(xy, edges, n)
+    for step in range(10):
+        if step in (0, 5):
+            xy = original.copy()
+            weights = 1. + (.36 if step == 0 else 1.1)*importance
+        seg, t, _ = assign(xy, edges, customers)
+        xy = fit(xy, edges, customers, n, seg, t, weights)
+        cost = norm(xy[a]-xy[b]).sum()
+        if cost >= best - .00001 or directness(xy, edges, n) > limit:
+            continue
+        # Test the new geometry itself, not just the convex surrogate.
+        if np.max(assign(xy, edges, customers)[2]) > RADIUS:
+            continue
+        best = cost
+        nodes, links = compact(xy, edges.tolist())
+    return nodes, links
+
+
+def quality(nodes, links, homes, mass, peak_count):
+    """Estimate resilience for all peaks, independently of the hidden station subset."""
+    import networkx as nx
+    xy, edges = np.array(nodes), np.array(links)
+    a, b = edges.T
+    length = float(norm(xy[a]-xy[b]).sum())
+    graph = nx.Graph(links)
+    if not nx.is_connected(graph) or len(graph) != len(nodes):
+        raise ValueError('Disconnected design')
+    # Peel feeders with no peak downstream before measuring bridge length.
+    leaves = [i for i in graph if i >= peak_count and graph.degree(i) == 1]
+    while leaves:
+        i = leaves.pop()
+        j = next(iter(graph[i]))
+        graph.remove_node(i)
+        if j >= peak_count and graph.degree(j) == 1:
+            leaves.append(j)
+    exposed = sum(norm(xy[i]-xy[j]) for i, j in nx.bridges(graph)) / length
+    network = csr_matrix((norm(xy[a]-xy[b]), (a,b)), shape=(len(xy),len(xy)))
+    by_rail = dijkstra(network, indices=np.arange(peak_count), directed=False)[:, :peak_count]
+    straight = cdist(xy[:peak_count], xy[:peak_count])
+    stretch = by_rail / (straight+np.eye(peak_count))
+    # A very sparse city may count only one district. Check both global trips
+    # and trips weighted by the population around their endpoints.
+    pressure = (cdist(xy[:peak_count], homes) < 3.) @ mass
+    w = np.sqrt(np.maximum(1.e-8, pressure))
+    density = np.outer(w, w)
+    np.fill_diagonal(density, 0.)
+    journeys = stretch.sum() / (peak_count * (peak_count-1))
+    dense = (stretch * density).sum() / density.sum()
+    served = mass[assign(xy, edges, homes)[2] <= RADIUS+1e-8].sum()
+    # Average journeys can hide a large loss in suburban or central trips.
+    # Use overlapping districts so middle-distance trips affect both checks.
+    order = np.argsort(norm(xy[:peak_count]), kind='stable')
+    count = max(2, 2*peak_count//3)
+    def local(indices):
+        return stretch[np.ix_(indices, indices)].sum() / (count*(count-1))
+    return np.array([length, journeys, dense, exposed, served,
+                     local(order[:count]), local(order[-count:])])
+
+
+def within_limits(score, baseline, goal):
+    """Cap the total drift from the first layout across all optional stages."""
+    return (np.isfinite(score).all()
+            and max(score[1]-baseline[1], score[2]-baseline[2]) <= .017
+            and np.max(score[5:]-baseline[5:]) <= .019
+            and score[3] <= baseline[3] + (.009 if baseline[3] else 1.e-10)
+            and score[4] >= max(min(goal, baseline[4])-.0004, baseline[4]-.0019))
+
+
+def refine(city, network, baseline, goal, homes, mass):
+    """Allow easier walks or shared track only inside the service envelope."""
+    n = len(network['peaks'])
+    chosen = network
+    best = quality(network['nodes'], network['links'], homes, mass, n)
+    # Each branch edit can change which walking paths are attractive. Try
+    # fitting both directly and after exchanging branches. Keep a safe fallback.
+    variants = [network]
+    for improve in (trade_branches, fit_walking_disks):
+        for source in tuple(variants):
+            try:
+                candidate = improve(city, source)
+                if candidate is source or candidate['peaks'] != list(range(n)):
+                    continue
+                score = quality(candidate['nodes'], candidate['links'], homes, mass, n)
+                if improve is trade_branches:
+                    variants.append(candidate)
+                if score[0] < best[0] - 1.e-6 and within_limits(score, baseline, goal):
+                    chosen, best = candidate, score
+            except (ArithmeticError, ValueError, RuntimeError, np.linalg.LinAlgError):
+                continue
+    return chosen
+
+
 def solve(city):
     peaks = np.asarray(city['peaks'], float)
     people = np.asarray(city['people'], float)
     homes = people[:, :2]
     total = people[:, 2].sum()
     mass = people[:, 2]/total
-    edges = build(peaks, people)
-    nodes, links = shape(peaks, edges, homes, mass)
+    n = len(peaks)
+    if n < 2:
+        return {'nodes': peaks.tolist(), 'links': [], 'peaks': list(range(n))}
     # A dense inner district can support a higher coverage target at low cost.
     central = mass[norm(homes) < 10].sum()
     urban_scale = np.clip(np.log2(total/3_000_000), 0., 1.)
     goal = min(.80, .64 + .11*urban_scale + .24*max(0., central-.40))
-    feeders(nodes, links, homes, mass, goal)
-    nodes, links = tighten(nodes, links, homes, len(peaks))
-    return {'nodes': nodes, 'links': links, 'peaks': list(range(len(peaks)))}
+    # A fixed set of independent searches prices residents and extra bends
+    # differently. Compare finished networks, including their feeder costs.
+    trials = [(4701,215.,0.,1.6), (8303,60.,.003,2.4), (9149,365.,.006,1.8),
+              (15173,135.,.004,1.15), (20231,40.,.007,1.9), (39989,260.,.002,2.2)]
+    best = None
+    risk, target = service_limits((cdist(peaks,homes) <= 3.) @ people[:,2])
+    for seed, price, extra, bend_cost in trials:
+        edges = build(peaks, people, seed, price, extra)
+        nodes, links = shape(peaks, edges, homes, mass, bend_cost)
+        feeders(nodes, links, homes, mass, goal)
+        nodes, links = tighten(nodes, links, homes, n)
+        if best is None:
+            best = quality(nodes, links, homes, mass, n)
+            original = best.copy()
+            solution = nodes, links
+        try:
+            fitted = relax(nodes, links, homes, n)
+        except (ArithmeticError, ValueError, RuntimeError, np.linalg.LinAlgError):
+            fitted = (nodes, links)
+        for cand in [(nodes, links), fitted]:
+            try:
+                score = quality(*cand, homes, mass, n)
+            except (ArithmeticError, ValueError, RuntimeError, np.linalg.LinAlgError):
+                continue
+            if (score[0] < best[0] - 1.e-6 and within_limits(score, original, goal)
+                    and score[1] <= original[1] + .009
+                    and score[2] <= max(original[2]+.01, target+.012)
+                    and score[3] <= min(original[3]+.009, risk+.002)
+                    and score[4] >= min(goal, original[4])-1e-8):
+                best, solution = score, cand
+    nodes, links = solution
+    network = {'nodes': nodes, 'links': links, 'peaks': list(range(n))}
+    return refine(city, network, original, goal, homes, mass)
 
 
 if __name__ == '__main__':

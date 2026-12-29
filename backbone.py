@@ -64,7 +64,7 @@ def service_limits(local):
     return risk, 1.31 + .32*risk
 
 
-def route_cost(peaks, people, distances, d):
+def route_cost(peaks, people, distances, d, price):
     """Estimate how much extra track a straight link would save in feeders."""
     keep = distances.min(axis=0) > 1.
     points = people[keep, :2]
@@ -80,11 +80,11 @@ def route_cost(peaks, people, distances, d):
             along = delta @ direction
             across = delta @ np.array([direction[1], -direction[0]])
             hit = (along > 0) & (along < d[i, j]) & (np.abs(across) < 1.1)
-            discount[i, j] = discount[j, i] = min(.5*d[i, j], 215. * mass[hit].sum())
+            discount[i, j] = discount[j, i] = min(.5*d[i, j], price * mass[hit].sum())
     return (d - discount).tolist()
 
 
-def build(peaks, people):
+def build(peaks, people, seed=4701, price=215., headroom=0.):
     """Trade shortcuts against track and estimate the demand for each corridor."""
     n = len(peaks)
     if n < 3:
@@ -96,13 +96,14 @@ def build(peaks, people):
     distances = cdist(peaks, people[:, :2])
     local = (distances <= 3.0) @ people[:, 2]
     risk, target = service_limits(local)
-    prices = route_cost(peaks, people, distances, d)
+    target += headroom
+    prices = route_cost(peaks, people, distances, d, price)
     weight = 0.55 + 0.45 * np.sqrt(local / max(1.0, local.mean()))
     pairs = np.outer(weight, weight)
     np.fill_diagonal(pairs, 0.0)
     avg = inverse / (n * (n - 1))
     dense = inverse * pairs / pairs.sum()
-    rng = Random(4701)
+    rng = Random(seed)
     starts = rng.sample(range(n), min(n, 12))
     cycles = [tour(d, start) for start in starts]
     edges = min(cycles, key=lambda e: sum(cost[i][j] for i, j in sorted(e)))
@@ -155,7 +156,8 @@ def build(peaks, people):
                                 + 2.2*max(0., fraction-risk))
 
     current = energy(price, metric(), 0.)
-    steps = 1800 * n
+    cycles = 6 if seed == 4701 else 4
+    steps = 300 * cycles * n
     for step in range(steps):
         x = rng.random()
         a, b = rng.choice(ordered)
@@ -188,7 +190,7 @@ def build(peaks, people):
         if fraction < risk + .07:
             stretch = metric()
             new = energy(new_price, stretch, fraction)
-            temperature = .32 * (.025 ** ((step*6 / steps) % 1))
+            temperature = .32 * (.025 ** ((step*cycles / steps) % 1))
             if stretch <= target and fraction <= risk and new_price < best_price - 1e-7:
                 best, best_price = sorted((edges - set(remove)) | set(add)), new_price
             if new <= current or rng.random() < np.exp((current-new)/temperature):

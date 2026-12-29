@@ -1,24 +1,26 @@
 # Shorter Lines
 
-**Practice score** · 56.4, all five cities passed. Lower is better.<br>
-**Method** · I start with a ring through the population peaks and exchange links to shorten trips while limiting how much track can isolate a peak. I bend lines towards unserved homes, add short branches where the most residents benefit per kilometre, and slide junctions to trim track without losing coverage.<br>
-**Biggest saving** · Letting quieter districts use branches freed up the most track in Vienna, where the revised network used 334.7 km against 409.4 km in the first version.<br>
-**Failure risk** · A city with sparse outer districts and a well-connected suburban railway could have fewer vulnerable links than the model anticipates.
+**Practice score** · 55.4 across five cities, all five passed.<br>
+**Method** · I start with a ring of population peaks, then trade links to shorten trips while limiting the track whose loss could strand a district. I compare six designs, exchange branches to serve more people per kilometre and shift bends within walking distance of homes while checking trips in both central and outer districts.<br>
+**Biggest saving** · Moving from a fully redundant core to a density-based allowance for branches made the largest early difference in Vienna, where the design went from 409.4 to 334.7 km.<br>
+**Failure risk** · A final city could count an unusual group of outlying stations whose journeys are less direct than the district averages suggest.
 
-## Run
+## Running the entry
 
-Use Python 3.12 and the versions of NumPy and SciPy listed in the [challenge kit](https://github.com/LordSecretive/beat-the-slime-mould/tree/867823f0b931eba8429a84e243f0974560872afa). Keep both Python files in one directory. To generate one network from a stripped input, run `python entry.py city.json network.json`. To reproduce the practice score, run `python score.py --run /path/to/entry.py` from the kit directory with all four kit dependencies installed.
+Keep all four Python files together. Use Python 3.12 and the versions of NumPy, SciPy, NetworkX and Pillow in the [challenge kit](https://github.com/LordSecretive/beat-the-slime-mould/tree/867823f0b931eba8429a84e243f0974560872afa). Run `python entry.py city.json network.json` with the two input fields `people` and `peaks`. To reproduce the practice run from the kit directory, use `python score.py --run /path/to/entry.py`.
 
-The search uses seed 4701 and a fixed step count. It tests directness across all pairs and again with extra weight on densely populated areas. The population within 3 km of a typical peak sets the budget for vulnerable links. The coverage target uses the total population and the share of residents within 10 km of the origin. These are estimates. The solver sees only `people` and `peaks`.
+## What changed
 
-## Practice results
+The earlier public version scored 56.4. This revision saves 39.5 km across the practice set. Its largest reduction is 17.1 km in Seoul. These are sums and differences of the scorer's rounded city lengths.
+
+The core search uses six fixed seeds and step counts. A mixed-integer model weighs alternative terminals and bends. A second pass lets nearby lines share a stem and moves the places where a line meets each resident's walking radius. The first design remains available if the alternatives would make service too fragile or trips too long. Aggregate coverage can stay steady while the set of people near a line changes.
 
 | City | Track (km) | People within 1 km | Mean detour | Vulnerable track | Score |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Berlin | 343.1 | 70.43% | 1.3535 | 1.23% | 37.2 |
-| Madrid | 387.5 | 76.52% | 1.3714 | 1.10% | 54.5 |
-| Seoul | 525.6 | 75.04% | 1.3531 | 0.00% | 47.7 |
-| Vienna | 334.7 | 69.66% | 1.3905 | 11.60% | 55.0 |
-| Warsaw | 369.8 | 66.55% | 1.3421 | 12.34% | 87.8 |
+| Berlin | 337.0 | 70.28% | 1.3622 | 1.22% | 36.5 |
+| Madrid | 381.3 | 76.53% | 1.3689 | 1.33% | 53.7 |
+| Seoul | 508.5 | 75.10% | 1.3664 | 0.00% | 46.2 |
+| Vienna | 331.0 | 69.73% | 1.3805 | 11.88% | 54.4 |
+| Warsaw | 363.4 | 66.56% | 1.3148 | 12.05% | 86.3 |
 
-Practice data courtesy of the challenge kit, with population from WorldPop 2020 and reference railways from OpenStreetMap contributors. The final uses five unseen cities.
+Practice data come from the challenge kit, with WorldPop 2020 population data and reference railways from OpenStreetMap contributors. The five final cities are unknown. These networks model a competition task and omit terrain, costs and engineering constraints.
