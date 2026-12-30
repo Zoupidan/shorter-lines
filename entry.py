@@ -16,6 +16,7 @@ from scipy.spatial.distance import cdist
 
 from backbone import build, service_limits
 from branches import improve as trade_branches
+from junction import improve as share_trunks
 from paths import improve as fit_walking_disks
 
 
@@ -483,7 +484,18 @@ def solve(city):
                 best, solution = score, cand
     nodes, links = solution
     network = {'nodes': nodes, 'links': links, 'peaks': list(range(n))}
-    return refine(city, network, original, goal, homes, mass)
+    refined = refine(city, network, original, goal, homes, mass)
+    # The final pass bounds changes from the refined layout. Keep the same
+    # city-wide service envelope relative to the first layout as well.
+    try:
+        proposed = share_trunks(city, refined)
+        if proposed is not refined:
+            metrics = quality(proposed['nodes'], proposed['links'], homes, mass, n)
+            if within_limits(metrics, original, goal):
+                return proposed
+    except (ArithmeticError, ValueError, RuntimeError, np.linalg.LinAlgError):
+        pass
+    return refined
 
 
 if __name__ == '__main__':
